@@ -129,6 +129,8 @@ def search_youtube(name, employer, api_key, log):
     Search YouTube for video content featuring the target using the Data API v3.
     Runs multiple query variations to maximize coverage across interviews,
     keynotes, podcasts, and general appearances.
+    Results are filtered to only include videos where the target's name actually
+    appears in the title or description — the API does not honor quoted exact-match.
     Returns a list of YouTube video URLs.
     """
     section("YOUTUBE")
@@ -140,9 +142,12 @@ def search_youtube(name, employer, api_key, log):
         return []
 
     found_urls = []
-    seen = set()
+    seen       = set()
 
-    # Multiple targeted queries to cast a wide net
+    # All name parts must appear in the result for it to count as a match
+    name_parts = [p.lower() for p in name.split() if len(p) > 1]
+
+    # Multiple targeted queries — cast wide net, then filter down
     queries = [
         f'"{name}"',
         f'"{name}" interview',
@@ -158,11 +163,12 @@ def search_youtube(name, employer, api_key, log):
             resp = requests.get(
                 'https://www.googleapis.com/youtube/v3/search',
                 params={
-                    'part': 'snippet',
-                    'q': q,
-                    'type': 'video',
-                    'maxResults': 5,
-                    'key': api_key
+                    'part':            'snippet',
+                    'q':               q,
+                    'type':            'video',
+                    'maxResults':      10,         # fetch more candidates to survive filtering
+                    'relevanceLanguage': 'en',     # prefer English results
+                    'key':             api_key
                 },
                 timeout=10
             )
@@ -177,11 +183,20 @@ def search_youtube(name, employer, api_key, log):
                 vid_id = item['id'].get('videoId')
                 if not vid_id or vid_id in seen:
                     continue
+
+                snip        = item['snippet']
+                title       = snip.get('title', '')
+                description = snip.get('description', '')
+                haystack    = (title + ' ' + description).lower()
+
+                # Skip result if any part of the target's name is absent
+                if not all(part in haystack for part in name_parts):
+                    continue
+
                 seen.add(vid_id)
-                snip = item['snippet']
-                url  = f"https://www.youtube.com/watch?v={vid_id}"
+                url = f"https://www.youtube.com/watch?v={vid_id}"
                 found_urls.append(url)
-                found("Title",   snip.get('title', 'N/A'),        log)
+                found("Title",   title,                            log)
                 found("Channel", snip.get('channelTitle', 'N/A'), log)
                 found("Date",    snip.get('publishedAt', '')[:10], log)
                 found("URL",     url,                              log)
@@ -192,7 +207,7 @@ def search_youtube(name, employer, api_key, log):
             break
 
     if not found_urls:
-        warn("No results from YouTube API — falling back to dork links")
+        warn("No YouTube results matched the target name — falling back to dork links")
         _youtube_dorks(name, employer, log)
 
     return found_urls
