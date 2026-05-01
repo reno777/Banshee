@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+dist/
+build/
+.eggs/
+venv/
+.venv/
+env/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Banshee output
+*_audio_*/
+*_banshee_*.txt
+
+# API config (stored at ~/.banshee/config.json — not in repo)
+config.json
