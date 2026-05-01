@@ -18,7 +18,7 @@
 | **Internet Archive** | Searches archive.org for audio and video recordings — no API key needed |
 | **SoundCloud** | Generates direct SoundCloud search links for manual review |
 | **Google Dorks** | Generates targeted dork queries for conference recordings, earnings calls, and direct audio files |
-| **Company Sweep** | Runs a full audio hunt across all sources for an entire organization |
+| **Company Recon** | Enumerates employees via Hunter.io, scores each by vishing value, quick-scans for audio, and surfaces the top 5 targets with suggested pretexts |
 | **Audio Download** | Downloads found audio via `yt-dlp` with automatic format selection |
 | **Export Results** | Saves all found URLs and metadata to a timestamped text file |
 
@@ -48,7 +48,8 @@ Banshee stores keys in `~/.banshee/config.json` — you only enter them once. Ke
 
 | Key | Source | Free Tier | Required For |
 |-----|--------|-----------|-------------|
-| `youtube_api_key` | [Google Cloud Console](https://console.cloud.google.com/) → APIs & Services → YouTube Data API v3 | 10,000 units/day | `--youtube` / `-a` |
+| `youtube_api_key` | [Google Cloud Console](https://console.cloud.google.com/) → APIs & Services → YouTube Data API v3 | 10,000 units/day | `--youtube` / `-a`, `-c` |
+| `hunter_api_key` | [hunter.io/api-keys](https://hunter.io/api-keys) | 25 searches/month | `-c` (company recon) |
 | `listen_notes_key` | [listennotes.com/api](https://www.listennotes.com/api/) | 10 req/hr on free tier | `--podcasts` / `-a` |
 | `podcast_index_key` | [podcastindex.org/developer](https://api.podcastindex.org/) | Free, no hard limit | `--podcasts` / `-a` |
 | `podcast_index_secret` | Same as above (paired with key) | Free | `--podcasts` / `-a` |
@@ -107,7 +108,7 @@ python3 banshee.py -t "Jane Doe" -e "Acme Corp" --dorks
 python3 banshee.py -t "Jane Doe" --youtube -o ~/Desktop/targets/janedoe
 ```
 
-**Company-wide sweep (all sources, all executives):**
+**Company recon — enumerate employees, rank targets, suggest pretexts:**
 ```bash
 python3 banshee.py -c "Acme Corp"
 ```

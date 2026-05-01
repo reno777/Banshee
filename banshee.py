@@ -40,6 +40,7 @@ DEFAULT_CONFIG = {
     'listen_notes_key':     '',
     'podcast_index_key':    '',
     'podcast_index_secret': '',
+    'hunter_api_key':       '',
 }
 
 def load_config():
@@ -651,47 +652,297 @@ def print_dorks(name, employer):
 
     return [], log, out
 
-# ── COMPANY HUNT ──────────────────────────────────────────────────────────────
+# ── COMPANY RECON HELPERS ─────────────────────────────────────────────────────
 
-def company_hunt(company, config, log, quiet=False):
+# Keyword tiers for scoring how valuable a role is as a vishing target.
+# Checked top-down — first match wins.
+_POSITION_TIERS = [
+    (10, ('ceo', 'chief executive', 'president', 'coo', 'chief operating',
+          'cfo', 'chief financial', 'cto', 'chief technology', 'ciso',
+          'cio', 'chief information', 'cmo', 'chief marketing', 'chro')),
+    (9,  ('controller', 'treasurer', 'payroll', 'vp finance', 'finance director',
+          'vp it', 'it director', 'hr director', 'director of human')),
+    (8,  ('accounts payable', 'accounts receivable', 'vice president',
+          'human resources', 'benefits', 'sysadmin', 'systems administrator',
+          'network admin', 'security manager', 'it manager')),
+    (7,  ('accounting', 'financial', 'helpdesk', 'help desk', 'it support',
+          'desktop support', 'director', 'security analyst')),
+    (5,  ('manager', 'supervisor', 'lead', 'senior')),
+    (3,  ('coordinator', 'specialist', 'analyst', 'associate')),
+]
+
+def _score_position(position):
+    """Return a 0-10 vishing-value score for a job title."""
+    pos = (position or '').lower()
+    for score, keywords in _POSITION_TIERS:
+        if any(k in pos for k in keywords):
+            return score
+    return 2  # unknown / generic
+
+
+def _vishing_pretexts(position):
+    """Return suggested vishing scenario descriptions based on the target's role."""
+    pos = (position or '').lower()
+    if any(k in pos for k in ('ceo', 'chief executive', 'president', 'coo')):
+        return [
+            'Urgent board resolution requiring verbal authorization',
+            'Legal counsel requesting executive availability',
+            'Investor inquiry requiring direct executive contact',
+        ]
+    if any(k in pos for k in ('cfo', 'chief financial', 'controller', 'treasurer')):
+        return [
+            'Emergency wire transfer — vendor account change',
+            'External auditor requesting financial verification',
+            'Tax authority callback requiring immediate response',
+        ]
+    if any(k in pos for k in ('cto', 'cio', 'ciso', 'it director', 'vp it', 'security manager')):
+        return [
+            'Cloud provider security incident requiring account verification',
+            'SSL/VPN certificate expiry causing outage',
+            'Privileged access review from compliance team',
+        ]
+    if any(k in pos for k in ('helpdesk', 'help desk', 'it support', 'desktop', 'sysadmin')):
+        return [
+            'Executive password reset with urgency escalation',
+            'MFA device replacement for traveling executive',
+            'Emergency remote access provisioning',
+        ]
+    if any(k in pos for k in ('hr', 'human resources', 'payroll', 'benefits')):
+        return [
+            'Employee direct deposit change request',
+            'W2 correction from payroll provider',
+            'Benefits enrollment system credential reset',
+        ]
+    if any(k in pos for k in ('accounts payable', 'accounts receivable', 'accounting', 'financial')):
+        return [
+            'Vendor bank account update — payment pending',
+            'Invoice dispute requiring authorization code',
+            'ACH routing change from known vendor',
+        ]
+    if any(k in pos for k in ('vice president', 'vp', 'svp', 'evp', 'director')):
+        return [
+            'Contract approval escalation from legal',
+            'Compliance verification call from regulator',
+            'Budget authorization needed before deadline',
+        ]
+    return [
+        'IT security audit — credential verification',
+        'Delivery confirmation for sensitive shipment',
+        'Policy acknowledgment required by HR',
+    ]
+
+
+def _quick_audio_scan(name, company, yt_key):
     """
-    Company-wide audio sweep. Searches YouTube, earnings call dorks, and
-    Internet Archive for audio/video tied to the organization.
-    Returns a list of downloadable URLs.
+    Lightweight per-employee audio scan used during company recon.
+    Runs one YouTube search + one Archive search rather than the full deep dive.
+    Keeps quota usage low (~101 units per employee) when scanning many people.
+    Returns (url_count, found_urls, log_entries).
     """
-    section(f"COMPANY HUNT: {company}")
-    found_urls = []
+    urls       = []
+    log        = []
+    name_parts = [p.lower() for p in name.split() if len(p) > 1]
 
-    section("YOUTUBE")
-    yt_q = quote_plus(company)
-    for label, url in [
-        ('Official channel', f"https://www.youtube.com/results?search_query={yt_q}+official"),
-        ('Earnings calls',   f"https://www.youtube.com/results?search_query={quote_plus(company + ' earnings call')}"),
-        ('Exec interviews',  f"https://www.youtube.com/results?search_query={quote_plus(company + ' executive interview')}"),
-        ('Press conf',       f"https://www.youtube.com/results?search_query={quote_plus(company + ' press conference')}"),
-    ]:
-        print(f"  {Wh}[ {Cy}>{Wh} ] {label:<20}: {Cy}{url}{Rs}")
-        log.append(f"[company-yt] {label}: {url}")
+    # Single YouTube search — one query, filtered by name presence
+    if yt_key:
+        try:
+            resp = requests.get(
+                'https://www.googleapis.com/youtube/v3/search',
+                params={
+                    'part':              'snippet',
+                    'q':                 f'"{name}"',
+                    'type':              'video',
+                    'maxResults':        5,
+                    'relevanceLanguage': 'en',
+                    'key':               yt_key,
+                },
+                timeout=10
+            )
+            if resp.status_code == 200:
+                items      = resp.json().get('items', [])
+                vid_ids    = [i['id'].get('videoId') for i in items if i['id'].get('videoId')]
+                vid_snips  = {i['id']['videoId']: i['snippet'] for i in items if i['id'].get('videoId')}
+                full_snips = _fetch_full_snippets(vid_ids, yt_key)
+                for vid_id in vid_ids:
+                    snip     = full_snips.get(vid_id, vid_snips[vid_id])
+                    haystack = (snip.get('title', '') + ' ' + snip.get('description', '')).lower()
+                    if all(p in haystack for p in name_parts):
+                        url = f"https://www.youtube.com/watch?v={vid_id}"
+                        urls.append(url)
+                        log.append(f"[yt] {snip.get('title', 'N/A')}: {url}")
+        except Exception:
+            pass
 
-    section("EARNINGS CALLS & MEDIA DORKS")
-    info("Tip: quarterly earnings calls often have hours of clean executive audio")
+    # Internet Archive — free, no quota
+    try:
+        for mediatype in ('audio', 'movies'):
+            resp = requests.get(
+                'https://archive.org/advancedsearch.php',
+                params={
+                    'q':      f'"{name}" AND mediatype:{mediatype}',
+                    'fl[]':   ['identifier', 'title'],
+                    'output': 'json',
+                    'rows':   3,
+                },
+                timeout=10
+            )
+            for doc in resp.json().get('response', {}).get('docs', []):
+                url = f"https://archive.org/details/{doc.get('identifier', '')}"
+                if url not in urls:
+                    urls.append(url)
+                    log.append(f"[archive] {doc.get('title', 'N/A')}: {url}")
+    except Exception:
+        pass
+
+    return len(urls), urls, log
+
+
+def _linkedin_employee_dorks(company, log):
+    """
+    Fallback when Hunter.io finds no results — generate Google dorks
+    to manually enumerate company employees on LinkedIn.
+    """
+    section("LINKEDIN EMPLOYEE DORKS")
+    info("Use these to manually enumerate employees, then run with -t for individual deep dives")
     for label, dork in [
-        ('Earnings call',    f'"{company}" "earnings call"'),
-        ('Press conference', f'"{company}" "press conference"'),
-        ('Exec interview',   f'"{company}" (CEO OR CTO OR CFO OR CISO) interview'),
-        ('CNBC/Bloomberg',   f'"{company}" (CNBC OR Bloomberg OR "Fox Business")'),
-        ('Podcast feature',  f'"{company}" podcast (CEO OR CTO OR CFO OR executive)'),
-        ('Archive audio',    f'"{company}" site:archive.org'),
+        ('All employees', f'site:linkedin.com/in "{company}"'),
+        ('Executives',    f'site:linkedin.com/in "{company}" (CEO OR CFO OR CTO OR CISO OR COO)'),
+        ('Finance',       f'site:linkedin.com/in "{company}" (CFO OR controller OR treasurer OR "finance director")'),
+        ('IT/Security',   f'site:linkedin.com/in "{company}" (CTO OR CISO OR "IT director" OR sysadmin)'),
+        ('HR/Payroll',    f'site:linkedin.com/in "{company}" (HR OR payroll OR "human resources")'),
     ]:
         url = f"https://www.google.com/search?q={quote_plus(dork)}"
         print(f"  {Wh}[ {Cy}>{Wh} ] {label:<20}: {Cy}{url}{Rs}")
-        log.append(f"[dork] {label}: {url}")
+        log.append(f"[linkedin] {label}: {url}")
 
-    arc_urls, arc_log, arc_out = search_archive(company, '')
-    for line in arc_out:
-        print(line)
-    found_urls += arc_urls
-    log        += arc_log
+# ── COMPANY HUNT ──────────────────────────────────────────────────────────────
+
+def company_hunt(company, config, log, yt_key='', quiet=False):
+    """
+    Company recon and target prioritization engine.
+
+    Phase 1 — Employee discovery via Hunter.io domain search.
+    Phase 2 — Score each employee's role by vishing value (0-10).
+    Phase 3 — Quick parallel audio scan per employee (YouTube + Archive).
+    Phase 4 — Composite score: position (65%) + audio presence (35%).
+    Phase 5 — Print top 5 ranked targets with suggested vishing pretexts.
+
+    Falls back to LinkedIn dork links if Hunter.io returns no results.
+    Returns a list of audio URLs from the top 5 targets.
+    """
+    section(f"COMPANY RECON: {company}")
+
+    hunter_key = resolve_key(
+        config, 'hunter_api_key',
+        'Hunter.io API key (hunter.io/api-keys — enter to skip)',
+        quiet=quiet
+    )
+
+    # ── Phase 1: Employee discovery ──────────────────────────────────────────
+    employees = []
+
+    if hunter_key:
+        info(f"Searching Hunter.io for {company} employees...")
+        try:
+            resp = requests.get(
+                'https://api.hunter.io/v2/domain-search',
+                params={'company': company, 'api_key': hunter_key, 'limit': 100},
+                timeout=15
+            )
+            if resp.status_code == 401:
+                err("Invalid Hunter.io API key")
+            elif resp.status_code == 200:
+                data   = resp.json().get('data', {})
+                domain = data.get('domain', 'unknown')
+                emails = data.get('emails', [])
+                info(f"Domain: {domain}  —  {len(emails)} contacts found")
+                for e in emails:
+                    first = (e.get('first_name') or '').strip()
+                    last  = (e.get('last_name')  or '').strip()
+                    name  = f"{first} {last}".strip()
+                    if name:
+                        employees.append({
+                            'name':     name,
+                            'position': (e.get('position') or '').strip(),
+                            'email':    (e.get('value')    or '').strip(),
+                        })
+            else:
+                err(f"Hunter.io error: HTTP {resp.status_code}")
+        except Exception as e:
+            err(f"Hunter.io error: {e}")
+
+    if not employees:
+        warn("No employees found via Hunter.io — falling back to LinkedIn dorks")
+        _linkedin_employee_dorks(company, log)
+        return []
+
+    # ── Phase 2: Score positions ─────────────────────────────────────────────
+    for emp in employees:
+        emp['pos_score'] = _score_position(emp['position'])
+
+    # ── Phase 3: Quick parallel audio scan ───────────────────────────────────
+    info(f"Scanning {len(employees)} employees for audio/video presence (parallel)...")
+
+    def _scan(emp):
+        return _quick_audio_scan(emp['name'], company, yt_key)
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        futures = {pool.submit(_scan, emp): emp for emp in employees}
+        for future, emp in futures.items():
+            try:
+                count, urls, emp_log = future.result()
+            except Exception:
+                count, urls, emp_log = 0, [], []
+            emp['audio_count'] = count
+            emp['audio_urls']  = urls
+            emp['audio_log']   = emp_log
+
+    # ── Phase 4: Composite score and sort ────────────────────────────────────
+    for emp in employees:
+        audio_pts      = min(emp['audio_count'], 5)         # cap raw count at 5
+        emp['score']   = round(emp['pos_score'] * 0.65 + audio_pts * 0.7, 1)
+
+    employees.sort(key=lambda x: x['score'], reverse=True)
+
+    # ── Employee roster ───────────────────────────────────────────────────────
+    section("EMPLOYEES FOUND")
+    for emp in employees:
+        pos_disp   = emp['position'] or 'Unknown'
+        audio_disp = f"{emp['audio_count']} result(s)" if emp['audio_count'] else 'none found'
+        print(f"  {Wh}{emp['name']:<28}{Dim}{pos_disp:<32}{Cy}audio: {audio_disp}{Rs}")
+
+    # ── Phase 5: Top 5 with pretexts ─────────────────────────────────────────
+    top5 = employees[:5]
+    section("TOP VISHING TARGETS")
+
+    found_urls = []
+    for i, emp in enumerate(top5, 1):
+        pretexts = _vishing_pretexts(emp['position'])
+        pos_disp = emp['position'] or 'Unknown'
+
+        print(f"\n  {Ma}[ #{i} ] {Wh}{emp['name']}{Rs}")
+        print(f"         {Dim}Position : {pos_disp}{Rs}")
+        print(f"         {Dim}Email    : {emp['email'] or 'N/A'}{Rs}")
+        print(f"         {Cy}Score    : {emp['score']}/10  "
+              f"(role: {emp['pos_score']}/10  |  audio: {emp['audio_count']} result(s)){Rs}")
+
+        if emp['audio_urls']:
+            print(f"         {Gr}Audio/Video:{Rs}")
+            for url in emp['audio_urls'][:3]:
+                print(f"           {Gr}{url}{Rs}")
+            found_urls.extend(emp['audio_urls'])
+
+        print(f"         {Ye}Suggested pretexts:{Rs}")
+        for p in pretexts:
+            print(f"           {Ye}•{Rs} {p}")
+
+        log.append(f"\n[target-{i}] {emp['name']} | {pos_disp} | score:{emp['score']}")
+        for url in emp['audio_urls']:
+            log.append(f"  [audio] {url}")
+        for emp_log_line in emp['audio_log']:
+            log.append(f"  {emp_log_line}")
+        for p in pretexts:
+            log.append(f"  [pretext] {p}")
 
     return found_urls
 
@@ -814,6 +1065,7 @@ def main():
 
     log        = []
     found_urls = []
+    yt_key     = ''
 
     if args.target:
         name     = args.target.strip()
@@ -827,7 +1079,7 @@ def main():
         divider()
 
         # ── Resolve all API keys upfront (must be sequential — interactive) ──
-        yt_key = ln_key = pi_key = pi_secret = ''
+        ln_key = pi_key = pi_secret = ''
 
         if run_all or args.youtube:
             yt_key = resolve_key(
@@ -890,8 +1142,15 @@ def main():
                     found_urls.append(url)
 
     if args.company:
+        # Resolve YouTube key for per-employee quick scans if not already done
+        if not args.target:
+            yt_key = resolve_key(
+                config, 'youtube_api_key',
+                'YouTube Data API key (console.cloud.google.com — enter to skip)',
+                quiet=args.quiet
+            )
         found_urls += company_hunt(
-            args.company.strip(), config, log, quiet=args.quiet
+            args.company.strip(), config, log, yt_key=yt_key, quiet=args.quiet
         )
 
     divider()
