@@ -135,25 +135,53 @@ def err(msg, buf=None):
 
 # ── YOUTUBE HELPERS ───────────────────────────────────────────────────────────
 
+def _name_matches(name, title, description):
+    """
+    Strict name presence check using word-boundary regex.
+    Simple substring matching (e.g. 'notari' in 'notarino') produces false
+    positives. This requires each name part to appear as a whole word.
+
+    Returns True if:
+      - The full name appears as a contiguous phrase anywhere (title or desc), OR
+      - All name parts appear as whole words within the title alone.
+    """
+    name_l  = name.lower()
+    title_l = title.lower()
+    desc_l  = description.lower()
+    parts   = name_l.split()
+
+    # Full name as exact phrase anywhere
+    phrase_pat = r'\b' + re.escape(name_l) + r'\b'
+    if re.search(phrase_pat, title_l + ' ' + desc_l):
+        return True
+
+    # All parts as whole words in the title (parts in desc alone is too loose)
+    if all(re.search(r'\b' + re.escape(p) + r'\b', title_l) for p in parts):
+        return True
+
+    return False
+
+
 def _relevance_score(title, description, name):
     """
     Score how prominently the target's name appears in a video result.
     Higher score = name appears more prominently. Used to rank YouTube results.
+    Uses word-boundary matching consistent with _name_matches.
     """
     name_l  = name.lower()
     parts   = name_l.split()
     title_l = title.lower()
     desc_l  = description.lower()
 
-    if name_l in title_l:
-        return 10   # full name exact match in title
-    if all(p in title_l for p in parts):
-        return 7    # all name parts present in title
-    if name_l in desc_l:
-        return 4    # full name in description
-    if all(p in (title_l + ' ' + desc_l) for p in parts):
-        return 2    # name parts scattered across title + description
-    return 0
+    phrase_pat = r'\b' + re.escape(name_l) + r'\b'
+
+    if re.search(phrase_pat, title_l):
+        return 10   # full name phrase in title
+    if all(re.search(r'\b' + re.escape(p) + r'\b', title_l) for p in parts):
+        return 7    # all parts as whole words in title
+    if re.search(phrase_pat, desc_l):
+        return 4    # full name phrase in description
+    return 2        # parts found as whole words across title+desc (already passed _name_matches)
 
 
 def _fetch_full_snippets(video_ids, api_key):
@@ -249,8 +277,6 @@ def search_youtube(name, employer, api_key):
         _youtube_dorks(name, employer, log, out)
         return urls, log, out
 
-    name_parts = [p.lower() for p in name.split() if len(p) > 1]
-
     # Build query list — general, conference-specific, and employer-channel
     queries = [
         (f'"{name}"',              None),
@@ -319,16 +345,15 @@ def search_youtube(name, employer, api_key):
     # Fetch full descriptions for all candidates in one batch (cheap API call)
     full_snippets = _fetch_full_snippets(list(candidates.keys()), api_key)
 
-    # Score and filter — require all name parts to appear somewhere
+    # Score and filter — strict word-boundary name match required
     scored = []
     for vid_id, search_snip in candidates.items():
-        snip     = full_snippets.get(vid_id, search_snip)
-        title    = snip.get('title', '')
-        desc     = snip.get('description', '')
-        haystack = (title + ' ' + desc).lower()
+        snip  = full_snippets.get(vid_id, search_snip)
+        title = snip.get('title', '')
+        desc  = snip.get('description', '')
 
-        if not all(p in haystack for p in name_parts):
-            continue  # name doesn't appear in this result — skip
+        if not _name_matches(name, title, desc):
+            continue  # name not found as whole words — skip
 
         score = _relevance_score(title, desc, name)
         scored.append((score, vid_id, snip))
@@ -739,9 +764,8 @@ def _quick_audio_scan(name, company, yt_key):
     Keeps quota usage low (~101 units per employee) when scanning many people.
     Returns (url_count, found_urls, log_entries).
     """
-    urls       = []
-    log        = []
-    name_parts = [p.lower() for p in name.split() if len(p) > 1]
+    urls = []
+    log  = []
 
     # Single YouTube search — one query, filtered by name presence
     if yt_key:
@@ -764,12 +788,13 @@ def _quick_audio_scan(name, company, yt_key):
                 vid_snips  = {i['id']['videoId']: i['snippet'] for i in items if i['id'].get('videoId')}
                 full_snips = _fetch_full_snippets(vid_ids, yt_key)
                 for vid_id in vid_ids:
-                    snip     = full_snips.get(vid_id, vid_snips[vid_id])
-                    haystack = (snip.get('title', '') + ' ' + snip.get('description', '')).lower()
-                    if all(p in haystack for p in name_parts):
+                    snip  = full_snips.get(vid_id, vid_snips[vid_id])
+                    title = snip.get('title', '')
+                    desc  = snip.get('description', '')
+                    if _name_matches(name, title, desc):
                         url = f"https://www.youtube.com/watch?v={vid_id}"
                         urls.append(url)
-                        log.append(f"[yt] {snip.get('title', 'N/A')}: {url}")
+                        log.append(f"[yt] {title}: {url}")
         except Exception:
             pass
 
