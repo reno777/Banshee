@@ -12,12 +12,13 @@
 
 | Source | Description |
 |--------|-------------|
-| **YouTube** | Searches YouTube Data API v3 for videos featuring the target by name and employer |
+| **YouTube** | Searches YouTube Data API v3 for videos featuring the target — general, conference-specific, and within the employer's channel |
 | **Listen Notes** | Searches the Listen Notes podcast database for episodes mentioning the target |
 | **Podcast Index** | Searches the Podcast Index (open database) for relevant episodes |
-| **Internet Archive** | Searches archive.org for talks, panels, and recorded audio — no API key needed |
+| **Internet Archive** | Searches archive.org for audio and video recordings — no API key needed |
+| **SoundCloud** | Generates direct SoundCloud search links for manual review |
 | **Google Dorks** | Generates targeted dork queries for conference recordings, earnings calls, and direct audio files |
-| **Company Sweep** | Runs a full audio hunt across all sources for every executive/employee at a given company |
+| **Company Sweep** | Runs a full audio hunt across all sources for an entire organization |
 | **Audio Download** | Downloads found audio via `yt-dlp` with automatic format selection |
 | **Export Results** | Saves all found URLs and metadata to a timestamped text file |
 
@@ -52,7 +53,7 @@ Banshee stores keys in `~/.banshee/config.json` — you only enter them once. Ke
 | `podcast_index_key` | [podcastindex.org/developer](https://api.podcastindex.org/) | Free, no hard limit | `--podcasts` / `-a` |
 | `podcast_index_secret` | Same as above (paired with key) | Free | `--podcasts` / `-a` |
 
-Internet Archive (`--archive`) and dork generation (`--dorks`) require **no API keys**.
+Internet Archive (`--archive`), SoundCloud (`--soundcloud`), and dork generation (`--dorks`) require **no API keys**.
 
 <br>
 

@@ -40,7 +40,6 @@ DEFAULT_CONFIG = {
     'listen_notes_key':     '',
     'podcast_index_key':    '',
     'podcast_index_secret': '',
-    'soundcloud_client_id': '',
 }
 
 def load_config():
@@ -357,84 +356,30 @@ def search_youtube(name, employer, api_key):
 
 # ── SEARCH: SOUNDCLOUD ────────────────────────────────────────────────────────
 
-def search_soundcloud(name, employer, client_id):
+def search_soundcloud(name, employer):
     """
-    Search SoundCloud for tracks and sets featuring the target.
-    Uses the SoundCloud API v2 if a client_id is configured (free at soundcloud.com/you/apps).
-    Falls back to direct search URL links if no key is available.
-    Returns (found_urls, log_entries, output_lines).
+    Generate SoundCloud search links for the target.
+    SoundCloud API access requires a paid artist account, so this section
+    produces direct search URLs for manual review instead.
+    Returns ([], log_entries, output_lines).
     """
-    out  = []
-    log  = []
-    urls = []
+    out   = []
+    log   = []
+    query = f"{name} {employer}".strip() if employer else name
 
     section("SOUNDCLOUD", out)
 
-    query      = f"{name} {employer}".strip() if employer else name
-    name_parts = [p.lower() for p in name.split() if len(p) > 1]
+    for label, q in [
+        ('General',   query),
+        ('Interview', f"{name} interview"),
+        ('Podcast',   f"{name} podcast"),
+        ('Talk',      f"{name} talk"),
+    ]:
+        url = f"https://soundcloud.com/search?q={quote_plus(q)}"
+        _ln(f"  {Wh}[ {Cy}>{Wh} ] {label:<12}: {Cy}{url}{Rs}", out)
+        log.append(f"[soundcloud] {label}: {url}")
 
-    if not client_id:
-        warn("No SoundCloud client_id — generating search links", out)
-        warn("Get a free key at: soundcloud.com/you/apps", out)
-        for label, q in [
-            ('General',   query),
-            ('Interview', f"{name} interview"),
-            ('Podcast',   f"{name} podcast"),
-        ]:
-            url = f"https://soundcloud.com/search?q={quote_plus(q)}"
-            _ln(f"  {Wh}[ {Cy}>{Wh} ] {label:<12}: {Cy}{url}{Rs}", out)
-            log.append(f"[soundcloud] {label}: {url}")
-        return urls, log, out
-
-    seen = set()
-    for q in [query, f"{name} interview", f"{name} podcast"]:
-        try:
-            resp = requests.get(
-                'https://api-v2.soundcloud.com/search/tracks',
-                params={'q': q, 'client_id': client_id, 'limit': 10},
-                timeout=10
-            )
-            if resp.status_code == 401:
-                err("Invalid SoundCloud client_id", out)
-                break
-            if resp.status_code != 200:
-                err(f"SoundCloud error: HTTP {resp.status_code}", out)
-                break
-
-            for track in resp.json().get('collection', []):
-                title    = track.get('title', '')
-                username = track.get('user', {}).get('username', 'N/A')
-                desc     = track.get('description', '') or ''
-                haystack = (title + ' ' + username + ' ' + desc).lower()
-
-                if not all(p in haystack for p in name_parts):
-                    continue
-
-                permalink = track.get('permalink_url', '')
-                if not permalink or permalink in seen:
-                    continue
-                seen.add(permalink)
-
-                duration_s = track.get('duration', 0) // 1000
-                duration   = f"{duration_s // 60}m {duration_s % 60}s"
-                pub        = (track.get('created_at') or 'N/A')[:10]
-
-                urls.append(permalink)
-                found("Title",    title,     log, out)
-                found("Artist",   username,  log, out)
-                found("Duration", duration,  None, out)
-                found("Date",     pub,       None, out)
-                found("URL",      permalink, log, out)
-                _ln('', out)
-
-        except Exception as e:
-            err(f"SoundCloud error: {e}", out)
-            break
-
-    if not urls:
-        warn(f"No SoundCloud tracks matched: {name}", out)
-
-    return urls, log, out
+    return [], log, out
 
 # ── SEARCH: LISTEN NOTES API ──────────────────────────────────────────────────
 
@@ -882,18 +827,12 @@ def main():
         divider()
 
         # ── Resolve all API keys upfront (must be sequential — interactive) ──
-        yt_key = sc_key = ln_key = pi_key = pi_secret = ''
+        yt_key = ln_key = pi_key = pi_secret = ''
 
         if run_all or args.youtube:
             yt_key = resolve_key(
                 config, 'youtube_api_key',
                 'YouTube Data API key (console.cloud.google.com — enter to skip)',
-                quiet=args.quiet
-            )
-        if run_all or args.soundcloud:
-            sc_key = resolve_key(
-                config, 'soundcloud_client_id',
-                'SoundCloud client_id (soundcloud.com/you/apps — enter to skip)',
                 quiet=args.quiet
             )
         if run_all or args.podcasts:
@@ -920,7 +859,7 @@ def main():
             if run_all or args.youtube:
                 future_map['youtube']       = pool.submit(search_youtube,      name, employer, yt_key)
             if run_all or args.soundcloud:
-                future_map['soundcloud']    = pool.submit(search_soundcloud,   name, employer, sc_key)
+                future_map['soundcloud']    = pool.submit(search_soundcloud,   name, employer)
             if run_all or args.podcasts:
                 future_map['listen_notes']  = pool.submit(search_listen_notes, name, employer, ln_key)
                 future_map['podcast_index'] = pool.submit(search_podcast_index, name, pi_key, pi_secret)
