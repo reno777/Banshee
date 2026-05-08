@@ -144,6 +144,105 @@ python3 banshee.py -t "Jane Doe" -e "Acme Corp" -a -d -q -o ./output
 
 ---
 
+## shriek.py — Speaker Isolation
+
+> A banshee's shriek cuts through everything else. `shriek.py` isolates a single voice from many.
+
+Once Banshee has found and downloaded raw audio, `shriek.py` uses AI speaker diarization to identify every speaker across a set of MP3 files and extract all segments belonging to your target — producing individual clips, a per-source merged file, and one final merged file across all inputs.
+
+<br>
+
+### Dependencies & Setup
+
+**System dependency:**
+```bash
+# macOS
+brew install ffmpeg
+
+# Debian/Ubuntu
+sudo apt install ffmpeg
+```
+
+**Python packages:**
+```bash
+pip install pyannote.audio pydub torch audioop-lts
+```
+
+> `audioop-lts` is required on Python 3.13+ where the stdlib `audioop` module was removed.
+
+**HuggingFace token** — required to download the diarization model:
+
+1. Get a free token at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens)
+2. Accept the model license agreements:
+   - [pyannote/speaker-diarization-3.1](https://huggingface.co/pyannote/speaker-diarization-3.1)
+   - [pyannote/segmentation-3.0](https://huggingface.co/pyannote/segmentation-3.0)
+3. Export your token:
+   ```bash
+   export HF_TOKEN=your_token_here
+   ```
+
+> The first run downloads ~1GB of model weights. Subsequent runs use the cached model.
+
+<br>
+
+### Workflow
+
+`shriek.py` is a two-step process:
+
+**Step 1 — Identify speakers**
+
+Diarize all MP3s in a directory and export a short audio sample for each unique speaker label so you can listen and identify which label belongs to your target.
+
+```bash
+python3 shriek.py --mode identify --input ./audio
+```
+
+This prints a full speaker timeline and writes samples to `./audio/_speaker_samples/SPEAKER_00_sample.mp3`, etc.
+
+**Step 2 — Extract the target speaker**
+
+Once you know the label (e.g. `SPEAKER_00`), extract every segment of that speaker across all files:
+
+```bash
+python3 shriek.py --mode extract --input ./audio --speaker SPEAKER_00
+```
+
+<br>
+
+### Options
+
+| Flag | Description |
+|------|-------------|
+| `--mode` | `identify` — map speaker labels / `extract` — pull target speaker (required) |
+| `--input` | Directory containing MP3 files (required) |
+| `--speaker` | Speaker label to extract, e.g. `SPEAKER_00` (required for extract mode) |
+| `--output` | Output directory for extracted audio (default: `./extracted`) |
+| `--token` | HuggingFace token — falls back to `$HF_TOKEN` env var |
+| `--sample-duration` | Length in seconds of sample clips in identify mode (default: `6`) |
+
+<br>
+
+### Output Structure
+
+```
+extracted/
+├── clips/
+│   ├── interview1_SPEAKER_00_000_12.3s-18.7s.mp3
+│   ├── interview1_SPEAKER_00_001_34.1s-41.8s.mp3
+│   └── interview2_SPEAKER_00_000_5.0s-11.2s.mp3
+├── interview1_SPEAKER_00_merged.mp3
+├── interview2_SPEAKER_00_merged.mp3
+└── ALL_SPEAKER_00_merged.mp3
+```
+
+- **`clips/`** — every individual segment, named `<source>_<label>_<index>_<start>s-<end>s.mp3`
+- **`<source>_<label>_merged.mp3`** — all segments from a single input file concatenated
+- **`ALL_<label>_merged.mp3`** — single merged file across all input files — the primary voice clone training input
+
+<br>
+
+---
+
 ## Legal
 
 This tool is intended for **authorized security testing, red team engagements, and security research only**. All audio sources searched are publicly available. The user is responsible for ensuring their use complies with applicable laws, platform terms of service, and engagement scope.

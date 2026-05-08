@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""
+shriek.py
+-------
+Extracts all segments for a target speaker across multiple MP3 files
+using pyannote speaker diarization.
+
+WORKFLOW:
+  Step 1 — Identify which speaker label maps to your person:
+    python shriek.py --mode identify --input ./audio
+
+  Step 2 — Extract that speaker from all files:
+    python shriek.py --mode extract --input ./audio --speaker SPEAKER_00
+
+SETUP:
+  brew install ffmpeg
+  pip install pyannote.audio pydub torch audioop-lts
+
+  Get a free HuggingFace token at https://huggingface.co/settings/tokens
+  Accept model terms at:
+    https://huggingface.co/pyannote/speaker-diarization-3.1
+    https://huggingface.co/pyannote/segmentation-3.0
+  Then set: export HF_TOKEN=your_token_here
+"""
+
+import argparse
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+try:
+    from pyannote.audio import Pipeline
+    from pydub import AudioSegment
+    import torch
+except ImportError as e:
+    print(f"[!] Missing dependency: {e}")
+    print("    Run: pip install pyannote.audio pydub torch")
+    sys.exit(1)
+
+
+def to_wav_temp(mp3_path: Path) -> Path:
+    """Convert MP3 to a temp WAV so pyannote gets exact sample counts."""
+    tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+    tmp.close()
+    subprocess.run(
+        ["ffmpeg", "-y", "-i", str(mp3_path), tmp.name],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        check=True,
+    )
+    return Path(tmp.name)
+
+
+def load_pipeline(hf_token: str) -> Pipeline:
+    print("[*] Loading diarization pipeline (first run downloads ~1GB model)...")
+    pipeline = Pipeline.from_pretrained(
+        "pyannote/speaker-diarization-3.1",
+        token=hf_token
+    )
+    if torch.backends.mps.is_available():
+        print("[*] Using Apple MPS (Metal) acceleration")
+        pipeline.to(torch.device("mps"))
+    else:
+        print("[*] Using CPU (no GPU acceleration found)")
+    return pipeline
+
+
+def identify_speakers(pipeline: Pipeline, input_dir: Path, sample_duration_ms: int = 6000):
+    """
+    Run diarization on all MP3s, print the full speaker timeline,
+    and export a short audio sample per unique speaker so you can
+    listen and identify which label = your target person.
+    """
+    samples_dir = input_dir / "_speaker_samples"
+    samples_dir.mkdir(exist_ok=True)
+
+    speaker_first_occurrence: dict[str, tuple[AudioSegment, float, str]] = {}
+
+    for mp3_file in sorted(input_dir.glob("*.mp3")):
+        print(f"\n{'='*60}")
+        print(f"  File: {mp3_file.name}")
+        print(f"{'='*60}")
+
+        wav = to_wav_temp(mp3_file)
+        try:
+            diarization = pipeline(str(wav)).diarization
+        finally:
+            wav.unlink(missing_ok=True)
+        audio = AudioSegment.from_mp3(mp3_file)
+
+        for turn, _, speaker in diarization.itertracks(yield_label=True):
+            duration = turn.end - turn.start
+            print(f"  {speaker}  {turn.start:7.2f}s → {turn.end:7.2f}s  ({duration:.2f}s)")
+
+            if speaker not in speaker_first_occurrence:
+                speaker_first_occurrence[speaker] = (audio, turn.start, mp3_file.name)
+
+    print(f"\n{'='*60}")
+    print(f"  Exporting speaker samples → {samples_dir}/")
+    print(f"{'='*60}")
+
+    for speaker, (audio, start_time, source_file) in sorted(speaker_first_occurrence.items()):
+        start_ms = int(start_time * 1000)
+        end_ms = start_ms + sample_duration_ms
+        sample = audio[start_ms:end_ms]
+        sample_path = samples_dir / f"{speaker}_sample.mp3"
+        sample.export(sample_path, format="mp3")
+        print(f"  {speaker} → {sample_path.name}  (from {source_file} @ {start_time:.1f}s)")
+
+    print(f"\n[+] Done. Listen to the samples in:")
+    print(f"    {samples_dir.resolve()}")
+    print(f"\n    Then run:")
+    print(f"    python shriek.py --mode extract --input {input_dir} --speaker <SPEAKER_LABEL>")
+
+
+def extract_speaker(pipeline: Pipeline, input_dir: Path, speaker_label: str, output_dir: Path):
+    """
+    Extract all segments for speaker_label across all MP3s.
+
+    Outputs:
+      output_dir/clips/           — individual segment clips per file
+      output_dir/<file>_merged.mp3 — merged audio per input file
+      output_dir/ALL_merged.mp3   — single merged file across all input files
+    """
+    clips_dir = output_dir / "clips"
+    clips_dir.mkdir(parents=True, exist_ok=True)
+
+    all_segments = AudioSegment.empty()
+    total_segments = 0
+    total_duration_ms = 0
+
+    for mp3_file in sorted(input_dir.glob("*.mp3")):
+        print(f"\n{'='*60}")
+        print(f"  File: {mp3_file.name}")
+        print(f"{'='*60}")
+
+        wav = to_wav_temp(mp3_file)
+        try:
+            diarization = pipeline(str(wav)).diarization
+        finally:
+            wav.unlink(missing_ok=True)
+        audio = AudioSegment.from_mp3(mp3_file)
+
+        file_segments = AudioSegment.empty()
+        file_segment_count = 0
+
+        for turn, _, speaker in diarization.itertracks(yield_label=True):
+            if speaker != speaker_label:
+                continue
+
+            start_ms = int(turn.start * 1000)
+            end_ms = int(turn.end * 1000)
+            segment = audio[start_ms:end_ms]
+            duration_ms = end_ms - start_ms
+
+            # Individual clip filename: sourcefile_SPEAKER_001_12.3s-18.7s.mp3
+            clip_name = (
+                f"{mp3_file.stem}"
+                f"_{speaker_label}"
+                f"_{file_segment_count:03d}"
+                f"_{turn.start:.1f}s-{turn.end:.1f}s.mp3"
+            )
+            clip_path = clips_dir / clip_name
+            segment.export(clip_path, format="mp3")
+            print(f"  [{file_segment_count:03d}] {turn.start:7.2f}s → {turn.end:7.2f}s  ({duration_ms/1000:.2f}s)  → {clip_name}")
+
+            file_segments += segment
+            all_segments += segment
+            file_segment_count += 1
+            total_duration_ms += duration_ms
+
+        if file_segment_count > 0:
+            merged_path = output_dir / f"{mp3_file.stem}_{speaker_label}_merged.mp3"
+            file_segments.export(merged_path, format="mp3")
+            print(f"\n  → Merged ({file_segment_count} segments): {merged_path.name}")
+            total_segments += file_segment_count
+        else:
+            print(f"  (no segments found for {speaker_label} in this file)")
+
+    if total_segments > 0:
+        final_path = output_dir / f"ALL_{speaker_label}_merged.mp3"
+        all_segments.export(final_path, format="mp3")
+        print(f"\n{'='*60}")
+        print(f"  COMPLETE")
+        print(f"  Total segments : {total_segments}")
+        print(f"  Total duration : {total_duration_ms/1000:.1f}s ({total_duration_ms/60000:.1f} min)")
+        print(f"  Individual clips: {clips_dir.resolve()}/")
+        print(f"  Final merged   : {final_path.resolve()}")
+        print(f"{'='*60}")
+    else:
+        print(f"\n[!] No segments found for speaker '{speaker_label}' in any file.")
+        print(f"    Run --mode identify to see available speaker labels.")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Extract a target speaker's audio from MP3 files",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__
+    )
+    parser.add_argument(
+        "--mode", choices=["identify", "extract"], required=True,
+        help="identify: find speaker labels | extract: pull target speaker"
+    )
+    parser.add_argument(
+        "--input", required=True,
+        help="Directory containing MP3 files"
+    )
+    parser.add_argument(
+        "--speaker",
+        help="Speaker label to extract (e.g. SPEAKER_00). Required for extract mode."
+    )
+    parser.add_argument(
+        "--output", default="./extracted",
+        help="Output directory (default: ./extracted)"
+    )
+    parser.add_argument(
+        "--token",
+        help="HuggingFace token. Can also be set via HF_TOKEN environment variable."
+    )
+    parser.add_argument(
+        "--sample-duration", type=int, default=6,
+        help="Duration in seconds of speaker sample clips in identify mode (default: 6)"
+    )
+    args = parser.parse_args()
+
+    hf_token = args.token or os.environ.get("HF_TOKEN")
+    if not hf_token:
+        print("[!] HuggingFace token required.")
+        print("    Option 1: export HF_TOKEN=your_token")
+        print("    Option 2: pass --token your_token")
+        print("    Get a free token at: https://huggingface.co/settings/tokens")
+        sys.exit(1)
+
+    input_dir = Path(args.input)
+    if not input_dir.exists() or not input_dir.is_dir():
+        print(f"[!] Input directory not found: {input_dir}")
+        sys.exit(1)
+
+    mp3_files = list(input_dir.glob("*.mp3"))
+    if not mp3_files:
+        print(f"[!] No MP3 files found in: {input_dir}")
+        sys.exit(1)
+
+    print(f"[*] Found {len(mp3_files)} MP3 file(s) in {input_dir}")
+
+    pipeline = load_pipeline(hf_token)
+
+    if args.mode == "identify":
+        identify_speakers(pipeline, input_dir, sample_duration_ms=args.sample_duration * 1000)
+
+    elif args.mode == "extract":
+        if not args.speaker:
+            print("[!] --speaker is required for extract mode")
+            print("    Run --mode identify first to see speaker labels")
+            sys.exit(1)
+        extract_speaker(pipeline, input_dir, args.speaker, Path(args.output))
+
+
+if __name__ == "__main__":
+    main()
