@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 shriek.py
--------
+---------
 Extracts all segments for a target speaker across multiple MP3 files
 using pyannote speaker diarization.
 
@@ -36,12 +36,18 @@ try:
     import torch
 except ImportError as e:
     print(f"[!] Missing dependency: {e}")
-    print("    Run: pip install pyannote.audio pydub torch")
+    print("    Run: pip install pyannote.audio pydub torch audioop-lts")
     sys.exit(1)
 
 
 def to_wav_temp(mp3_path: Path) -> Path:
-    """Convert MP3 to a temp WAV so pyannote gets exact sample counts."""
+    """Convert MP3 to a temp WAV file before passing to pyannote.
+
+    pyannote's chunked inference expects exact sample counts per window.
+    MP3 decoders sometimes produce slightly fewer samples than expected,
+    which causes a ValueError inside the pipeline. WAV avoids this entirely.
+    The temp file is deleted by the caller immediately after diarization.
+    """
     tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
     tmp.close()
     subprocess.run(
@@ -53,11 +59,18 @@ def to_wav_temp(mp3_path: Path) -> Path:
 
 
 def load_pipeline(hf_token: str) -> Pipeline:
+    """Load the pyannote speaker diarization pipeline from HuggingFace.
+
+    The first run downloads ~1GB of model weights and caches them locally.
+    Subsequent runs load from cache and are much faster.
+    Uses Apple MPS (Metal) acceleration on Apple Silicon if available.
+    """
     print("[*] Loading diarization pipeline (first run downloads ~1GB model)...")
     pipeline = Pipeline.from_pretrained(
         "pyannote/speaker-diarization-3.1",
-        token=hf_token
+        token=hf_token,
     )
+    # MPS = Metal Performance Shaders, Apple Silicon GPU acceleration
     if torch.backends.mps.is_available():
         print("[*] Using Apple MPS (Metal) acceleration")
         pipeline.to(torch.device("mps"))
@@ -67,14 +80,19 @@ def load_pipeline(hf_token: str) -> Pipeline:
 
 
 def identify_speakers(pipeline: Pipeline, input_dir: Path, sample_duration_ms: int = 6000):
-    """
-    Run diarization on all MP3s, print the full speaker timeline,
-    and export a short audio sample per unique speaker so you can
-    listen and identify which label = your target person.
+    """Diarize all MP3s and export a short sample clip per unique speaker.
+
+    Prints the full speaker timeline for every file so you can see how
+    labels are distributed, then writes one audio sample per speaker to
+    _speaker_samples/ so you can listen and match a label to your target.
+    Only the first occurrence of each speaker across all files is sampled —
+    subsequent files may surface new labels if a speaker appears nowhere else.
     """
     samples_dir = input_dir / "_speaker_samples"
     samples_dir.mkdir(exist_ok=True)
 
+    # Keyed by speaker label — stores (audio, start_time, source_filename)
+    # for the first segment we encounter for that speaker across all files.
     speaker_first_occurrence: dict[str, tuple[AudioSegment, float, str]] = {}
 
     for mp3_file in sorted(input_dir.glob("*.mp3")):
@@ -82,9 +100,10 @@ def identify_speakers(pipeline: Pipeline, input_dir: Path, sample_duration_ms: i
         print(f"  File: {mp3_file.name}")
         print(f"{'='*60}")
 
+        # Convert to WAV for pyannote, then load MP3 separately for pydub
         wav = to_wav_temp(mp3_file)
         try:
-            diarization = pipeline(str(wav)).diarization
+            diarization = pipeline(str(wav)).speaker_diarization
         finally:
             wav.unlink(missing_ok=True)
         audio = AudioSegment.from_mp3(mp3_file)
@@ -96,6 +115,7 @@ def identify_speakers(pipeline: Pipeline, input_dir: Path, sample_duration_ms: i
             if speaker not in speaker_first_occurrence:
                 speaker_first_occurrence[speaker] = (audio, turn.start, mp3_file.name)
 
+    # Export one short clip per unique speaker so the user can listen and identify
     print(f"\n{'='*60}")
     print(f"  Exporting speaker samples → {samples_dir}/")
     print(f"{'='*60}")
@@ -115,13 +135,15 @@ def identify_speakers(pipeline: Pipeline, input_dir: Path, sample_duration_ms: i
 
 
 def extract_speaker(pipeline: Pipeline, input_dir: Path, speaker_label: str, output_dir: Path):
-    """
-    Extract all segments for speaker_label across all MP3s.
+    """Extract every segment for speaker_label across all MP3s in input_dir.
 
-    Outputs:
-      output_dir/clips/           — individual segment clips per file
-      output_dir/<file>_merged.mp3 — merged audio per input file
-      output_dir/ALL_merged.mp3   — single merged file across all input files
+    Output layout:
+      output_dir/clips/                      — one file per segment
+      output_dir/<source>_<label>_merged.mp3 — all segments from that source concatenated
+      output_dir/ALL_<label>_merged.mp3      — single merged file across all sources
+
+    The ALL_ merged file is the primary output for voice cloning — it gives
+    the model the longest possible continuous sample of just the target speaker.
     """
     clips_dir = output_dir / "clips"
     clips_dir.mkdir(parents=True, exist_ok=True)
@@ -135,9 +157,10 @@ def extract_speaker(pipeline: Pipeline, input_dir: Path, speaker_label: str, out
         print(f"  File: {mp3_file.name}")
         print(f"{'='*60}")
 
+        # Convert to WAV for pyannote, then load MP3 separately for pydub slicing
         wav = to_wav_temp(mp3_file)
         try:
-            diarization = pipeline(str(wav)).diarization
+            diarization = pipeline(str(wav)).speaker_diarization
         finally:
             wav.unlink(missing_ok=True)
         audio = AudioSegment.from_mp3(mp3_file)
@@ -154,7 +177,7 @@ def extract_speaker(pipeline: Pipeline, input_dir: Path, speaker_label: str, out
             segment = audio[start_ms:end_ms]
             duration_ms = end_ms - start_ms
 
-            # Individual clip filename: sourcefile_SPEAKER_001_12.3s-18.7s.mp3
+            # Clip filename format: sourcefile_SPEAKER_00_001_12.3s-18.7s.mp3
             clip_name = (
                 f"{mp3_file.stem}"
                 f"_{speaker_label}"
@@ -178,6 +201,7 @@ def extract_speaker(pipeline: Pipeline, input_dir: Path, speaker_label: str, out
         else:
             print(f"  (no segments found for {speaker_label} in this file)")
 
+    # Write the final cross-source merged file if any segments were found
     if total_segments > 0:
         final_path = output_dir / f"ALL_{speaker_label}_merged.mp3"
         all_segments.export(final_path, format="mp3")
@@ -197,34 +221,35 @@ def main():
     parser = argparse.ArgumentParser(
         description="Extract a target speaker's audio from MP3 files",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=__doc__
+        epilog=__doc__,
     )
     parser.add_argument(
         "--mode", choices=["identify", "extract"], required=True,
-        help="identify: find speaker labels | extract: pull target speaker"
+        help="identify: map speaker labels | extract: pull target speaker",
     )
     parser.add_argument(
         "--input", required=True,
-        help="Directory containing MP3 files"
+        help="Directory containing MP3 files",
     )
     parser.add_argument(
         "--speaker",
-        help="Speaker label to extract (e.g. SPEAKER_00). Required for extract mode."
+        help="Speaker label to extract (e.g. SPEAKER_00). Required for extract mode.",
     )
     parser.add_argument(
         "--output", default="./extracted",
-        help="Output directory (default: ./extracted)"
+        help="Output directory for extracted audio (default: ./extracted)",
     )
     parser.add_argument(
         "--token",
-        help="HuggingFace token. Can also be set via HF_TOKEN environment variable."
+        help="HuggingFace token. Falls back to HF_TOKEN environment variable.",
     )
     parser.add_argument(
         "--sample-duration", type=int, default=6,
-        help="Duration in seconds of speaker sample clips in identify mode (default: 6)"
+        help="Duration in seconds of speaker sample clips in identify mode (default: 6)",
     )
     args = parser.parse_args()
 
+    # Token can be passed on the CLI or pre-exported as an env var
     hf_token = args.token or os.environ.get("HF_TOKEN")
     if not hf_token:
         print("[!] HuggingFace token required.")
