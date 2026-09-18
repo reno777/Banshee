@@ -31,12 +31,13 @@ import tempfile
 from pathlib import Path
 
 try:
+    import numpy as np
     from pyannote.audio import Pipeline
     from pydub import AudioSegment
     import torch
 except ImportError as e:
     print(f"[!] Missing dependency: {e}")
-    print("    Run: pip install pyannote.audio pydub torch audioop-lts")
+    print("    Run: pip install pyannote.audio pydub torch audioop-lts numpy")
     sys.exit(1)
 
 
@@ -79,28 +80,75 @@ def load_pipeline(hf_token: str) -> Pipeline:
     return pipeline
 
 
+def clean_window_end(target_start: float, target_end: float, speaker: str, turns: list) -> float:
+    """Shrink target_end to stop before any other speaker's turn overlaps it.
+
+    pyannote can emit overlapping turns for different speakers when it detects
+    simultaneous speech (cross-talk). A window can be fully inside one speaker's
+    turn and still contain another speaker's voice if their turns overlap in
+    time, so this checks every other-speaker turn in the file, not just the
+    target turn's own boundaries.
+    """
+    window_end = target_end
+    for other_start, other_end, other_speaker in turns:
+        if other_speaker == speaker:
+            continue
+        if other_start < window_end and other_end > target_start:
+            window_end = min(window_end, max(other_start, target_start))
+    return window_end
+
+
+def verify_single_speaker(pipeline: Pipeline, audio: AudioSegment, start_s: float, end_s: float) -> bool:
+    """Re-diarize an isolated candidate window to catch a speaker change
+    that the full-file pass smoothed into one long turn.
+
+    Full-file diarization can miss a brief real speaker change inside what
+    it labels as one long turn — its clustering step has a lot of context
+    to merge across. Re-running the same model on just this short window in
+    isolation gives it far less to smooth over, so it's more likely to
+    notice if more than one speaker is actually present.
+    """
+    clip = audio[int(start_s * 1000):int(end_s * 1000)]
+    samples = np.array(clip.get_array_of_samples(), dtype=np.float32)
+    samples /= float(1 << (8 * clip.sample_width - 1))
+    if clip.channels > 1:
+        samples = samples.reshape((-1, clip.channels)).T
+    else:
+        samples = samples.reshape(1, -1)
+    waveform = torch.from_numpy(samples)
+    sub_diarization = pipeline({"waveform": waveform, "sample_rate": clip.frame_rate}).speaker_diarization
+    return len(sub_diarization.labels()) <= 1
+
+
 def identify_speakers(pipeline: Pipeline, input_dir: Path, sample_duration_ms: int = 6000):
     """Diarize all MP3s and export a short sample clip per unique speaker.
 
     Prints the full speaker timeline for every file so you can see how
     labels are distributed, then writes one audio sample per speaker to
     _speaker_samples/ so you can listen and match a label to your target.
-    Only the first occurrence of each speaker across all files is sampled —
-    subsequent files may surface new labels if a speaker appears nowhere else.
+    For each speaker, its turns are tried longest-first: each candidate window
+    is shrunk to exclude any overlapping speech from other speakers, then
+    re-diarized in isolation to catch a real speaker change that the
+    full-file pass smoothed into one long turn. Only a window that survives
+    both checks is exported.
     """
     samples_dir = input_dir / "_speaker_samples"
     samples_dir.mkdir(exist_ok=True)
 
-    # Keyed by speaker label — stores (audio, start_time, source_filename)
-    # for the first segment we encounter for that speaker across all files.
-    speaker_first_occurrence: dict[str, tuple[AudioSegment, float, str]] = {}
+    sample_duration_s = sample_duration_ms / 1000
+
+    # Keyed by speaker label — stores (audio, clip_start, clip_end, source_filename)
+    # for the cleanest, longest clip we can build for that speaker across all files.
+    speaker_best_clip: dict[str, tuple[AudioSegment, float, float, str]] = {}
+    # Same shape, but only overlap-checked against other turns, not re-verified —
+    # used if no candidate for a speaker ever passes re-verification.
+    speaker_fallback_clip: dict[str, tuple[AudioSegment, float, float, str]] = {}
 
     for mp3_file in sorted(input_dir.glob("*.mp3")):
         print(f"\n{'='*60}")
         print(f"  File: {mp3_file.name}")
         print(f"{'='*60}")
 
-        # Convert to WAV for pyannote, then load MP3 separately for pydub
         wav = to_wav_temp(mp3_file)
         try:
             diarization = pipeline(str(wav)).speaker_diarization
@@ -108,25 +156,57 @@ def identify_speakers(pipeline: Pipeline, input_dir: Path, sample_duration_ms: i
             wav.unlink(missing_ok=True)
         audio = AudioSegment.from_mp3(mp3_file)
 
-        for turn, _, speaker in diarization.itertracks(yield_label=True):
-            duration = turn.end - turn.start
-            print(f"  {speaker}  {turn.start:7.2f}s → {turn.end:7.2f}s  ({duration:.2f}s)")
+        turns = [(turn.start, turn.end, speaker) for turn, _, speaker in diarization.itertracks(yield_label=True)]
+        for start, end, speaker in turns:
+            print(f"  {speaker}  {start:7.2f}s → {end:7.2f}s  ({end - start:.2f}s)")
 
-            if speaker not in speaker_first_occurrence:
-                speaker_first_occurrence[speaker] = (audio, turn.start, mp3_file.name)
+        by_speaker: dict[str, list[tuple[float, float]]] = {}
+        for start, end, speaker in turns:
+            by_speaker.setdefault(speaker, []).append((start, end))
+
+        for speaker, spk_turns in by_speaker.items():
+            for t_start, t_end in sorted(spk_turns, key=lambda t: t[1] - t[0], reverse=True):
+                window_end = min(t_start + sample_duration_s, t_end)
+                window_end = clean_window_end(t_start, window_end, speaker, turns)
+                clip_duration = window_end - t_start
+                if clip_duration <= 0:
+                    continue
+
+                fallback = speaker_fallback_clip.get(speaker)
+                if fallback is None or clip_duration > (fallback[2] - fallback[1]):
+                    speaker_fallback_clip[speaker] = (audio, t_start, window_end, mp3_file.name)
+
+                if not verify_single_speaker(pipeline, audio, t_start, window_end):
+                    print(f"  [!] {speaker} candidate @ {t_start:.1f}s rejected — re-check found more than one speaker")
+                    continue
+
+                best = speaker_best_clip.get(speaker)
+                if best is None or clip_duration > (best[2] - best[1]):
+                    speaker_best_clip[speaker] = (audio, t_start, window_end, mp3_file.name)
+                if clip_duration >= sample_duration_s:
+                    break  # already found a full-length, re-verified clean window for this speaker
 
     # Export one short clip per unique speaker so the user can listen and identify
     print(f"\n{'='*60}")
     print(f"  Exporting speaker samples → {samples_dir}/")
     print(f"{'='*60}")
 
-    for speaker, (audio, start_time, source_file) in sorted(speaker_first_occurrence.items()):
+    all_speakers = sorted(set(speaker_best_clip) | set(speaker_fallback_clip))
+    for speaker in all_speakers:
+        clip_info = speaker_best_clip.get(speaker)
+        note = ""
+        if clip_info is None:
+            clip_info = speaker_fallback_clip[speaker]
+            note = "  [!] no window passed re-verification — may still contain cross-talk"
+
+        audio, start_time, end_time, source_file = clip_info
         start_ms = int(start_time * 1000)
-        end_ms = start_ms + sample_duration_ms
+        end_ms = int(end_time * 1000)
         sample = audio[start_ms:end_ms]
         sample_path = samples_dir / f"{speaker}_sample.mp3"
         sample.export(sample_path, format="mp3")
-        print(f"  {speaker} → {sample_path.name}  (from {source_file} @ {start_time:.1f}s)")
+        actual_duration = (end_ms - start_ms) / 1000
+        print(f"  {speaker} → {sample_path.name}  (from {source_file} @ {start_time:.1f}s, {actual_duration:.1f}s){note}")
 
     print(f"\n[+] Done. Listen to the samples in:")
     print(f"    {samples_dir.resolve()}")
@@ -157,7 +237,6 @@ def extract_speaker(pipeline: Pipeline, input_dir: Path, speaker_label: str, out
         print(f"  File: {mp3_file.name}")
         print(f"{'='*60}")
 
-        # Convert to WAV for pyannote, then load MP3 separately for pydub slicing
         wav = to_wav_temp(mp3_file)
         try:
             diarization = pipeline(str(wav)).speaker_diarization
