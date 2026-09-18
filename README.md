@@ -165,10 +165,17 @@ sudo apt install ffmpeg
 
 **Python packages:**
 ```bash
-pip install pyannote.audio pydub torch audioop-lts
+pip install pyannote.audio pydub torch audioop-lts numpy
 ```
 
 > `audioop-lts` is required on Python 3.13+ where the stdlib `audioop` module was removed.
+
+**Optional — background music/noise removal:**
+```bash
+pip install demucs
+```
+
+> Only required if you use `--denoise`. See [Removing background music/noise](#removing-background-musicnoise) below.
 
 **HuggingFace token** — required to download the diarization model:
 
@@ -207,6 +214,22 @@ Once you know the label (e.g. `SPEAKER_00`), extract every segment of that speak
 python3 shriek.py --mode extract --input ./audio --speaker SPEAKER_00
 ```
 
+Extracted output is written to `extracted/` inside whichever directory you passed as `--input`, unless you override it with `--output`.
+
+<br>
+
+### Removing background music/noise
+
+If your source audio has music or other background noise mixed in with the voice (e.g. a video clip, not a clean call recording), pass `--denoise` on either step:
+
+```bash
+python3 shriek.py --mode identify --input ./audio --denoise
+```
+
+This runs Demucs vocal separation on every MP3 in `--input` first, writing cleaned, music-free copies to `./audio/_vocals_only/`, and diarizes/extracts from that cleaned audio instead of the original. Isolating vocals first also tends to improve diarization accuracy itself, not just the final clip quality, since background music can otherwise interfere with speaker identification. Files already isolated in a previous run are skipped.
+
+Note: since diarization/extraction runs against `_vocals_only/`, that becomes the effective `--input` for that run — e.g. an `extract` step afterward should point `--input` at `./audio/_vocals_only`, and its output will land in `./audio/_vocals_only/extracted/`.
+
 <br>
 
 ### Options
@@ -216,9 +239,10 @@ python3 shriek.py --mode extract --input ./audio --speaker SPEAKER_00
 | `--mode` | `identify` — map speaker labels / `extract` — pull target speaker (required) |
 | `--input` | Directory containing MP3 files (required) |
 | `--speaker` | Speaker label to extract, e.g. `SPEAKER_00` (required for extract mode) |
-| `--output` | Output directory for extracted audio (default: `./extracted`) |
+| `--output` | Output directory for extracted audio (default: `<input>/extracted`) |
 | `--token` | HuggingFace token — falls back to `$HF_TOKEN` env var |
 | `--sample-duration` | Length in seconds of sample clips in identify mode (default: `6`) |
+| `--denoise` | Strip background music/noise via Demucs before diarizing (requires `pip install demucs`) |
 
 <br>
 

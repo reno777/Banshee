@@ -12,19 +12,26 @@ WORKFLOW:
   Step 2 — Extract that speaker from all files:
     python shriek.py --mode extract --input ./audio --speaker SPEAKER_00
 
+  Optional — strip background music/noise before diarizing (either mode):
+    python shriek.py --mode identify --input ./audio --denoise
+
 SETUP:
   brew install ffmpeg
-  pip install pyannote.audio pydub torch audioop-lts
+  pip install pyannote.audio pydub torch audioop-lts numpy
 
   Get a free HuggingFace token at https://huggingface.co/settings/tokens
   Accept model terms at:
     https://huggingface.co/pyannote/speaker-diarization-3.1
     https://huggingface.co/pyannote/segmentation-3.0
   Then set: export HF_TOKEN=your_token_here
+
+  --denoise requires Demucs (only if you use that flag):
+    pip install demucs
 """
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -57,6 +64,44 @@ def to_wav_temp(mp3_path: Path) -> Path:
         check=True,
     )
     return Path(tmp.name)
+
+
+def isolate_vocals(input_dir: Path) -> Path:
+    """Strip background music/noise from every MP3 in input_dir via Demucs.
+
+    Runs Demucs' vocal separation (htdemucs, --two-stems=vocals) on each file
+    and writes a vocals-only MP3 of the same name to input_dir/_vocals_only/,
+    skipping files already isolated from a previous run. Callers should
+    diarize/extract from the returned directory instead of the original —
+    background music otherwise confuses pyannote's speaker embeddings too,
+    not just the final clip audio.
+    """
+    if shutil.which("demucs") is None:
+        print("[!] Demucs not found.")
+        print("    Run: pip install demucs")
+        sys.exit(1)
+
+    vocals_dir = input_dir / "_vocals_only"
+    vocals_dir.mkdir(exist_ok=True)
+    demucs_out = input_dir / "_demucs_tmp"
+
+    for mp3_file in sorted(input_dir.glob("*.mp3")):
+        target = vocals_dir / mp3_file.name
+        if target.exists():
+            print(f"  [*] {mp3_file.name} already isolated, skipping")
+            continue
+
+        print(f"  [*] Isolating vocals: {mp3_file.name}")
+        subprocess.run(
+            ["demucs", "--two-stems=vocals", "-o", str(demucs_out), str(mp3_file)],
+            check=True,
+        )
+
+        vocals_wav = demucs_out / "htdemucs" / mp3_file.stem / "vocals.wav"
+        AudioSegment.from_wav(vocals_wav).export(target, format="mp3")
+
+    shutil.rmtree(demucs_out, ignore_errors=True)
+    return vocals_dir
 
 
 def load_pipeline(hf_token: str) -> Pipeline:
@@ -315,8 +360,8 @@ def main():
         help="Speaker label to extract (e.g. SPEAKER_00). Required for extract mode.",
     )
     parser.add_argument(
-        "--output", default="./extracted",
-        help="Output directory for extracted audio (default: ./extracted)",
+        "--output",
+        help="Output directory for extracted audio (default: <input>/extracted)",
     )
     parser.add_argument(
         "--token",
@@ -325,6 +370,10 @@ def main():
     parser.add_argument(
         "--sample-duration", type=int, default=6,
         help="Duration in seconds of speaker sample clips in identify mode (default: 6)",
+    )
+    parser.add_argument(
+        "--denoise", action="store_true",
+        help="Strip background music/noise via Demucs vocal separation before diarizing",
     )
     args = parser.parse_args()
 
@@ -349,6 +398,11 @@ def main():
 
     print(f"[*] Found {len(mp3_files)} MP3 file(s) in {input_dir}")
 
+    if args.denoise:
+        print("[*] Isolating vocals from background music/noise (Demucs)...")
+        input_dir = isolate_vocals(input_dir)
+        print(f"[+] Using cleaned audio from: {input_dir}")
+
     pipeline = load_pipeline(hf_token)
 
     if args.mode == "identify":
@@ -359,7 +413,8 @@ def main():
             print("[!] --speaker is required for extract mode")
             print("    Run --mode identify first to see speaker labels")
             sys.exit(1)
-        extract_speaker(pipeline, input_dir, args.speaker, Path(args.output))
+        output_dir = Path(args.output) if args.output else input_dir / "extracted"
+        extract_speaker(pipeline, input_dir, args.speaker, output_dir)
 
 
 if __name__ == "__main__":
